@@ -6,11 +6,15 @@
 //   node stock-refresh.mjs            dry run: reads the pages and prints what would change
 //   node stock-refresh.mjs --apply    writes it
 //   --force                           writes even when more rows change than a normal run (after a long gap)
+//   --force-new                       adds new products even when there are more than a normal run
+//   --no-new                          skips the new-products step
 //
-// Writes only price, stockStatus/stock_status, lastSeenAt, updatedAt (on a change), and un-hides a product that was
-// hidden as 'removed-from-site' once its own page is back. It never adds, deletes or hides products.
+// First adds the store's new products (new-products.mjs, from the item API). Then the refresh, which writes only price,
+// stockStatus/stock_status, lastSeenAt, updatedAt (on a change), and un-hides a product that was hidden as
+// 'removed-from-site' once its own page is back. Neither step deletes or hides products.
 import { MongoClient } from "mongodb";
 import { pathToFileURL } from "node:url";
+import { addNewProducts } from "./new-products.mjs";
 
 export const RULES = {
   concurrency: 3,
@@ -162,9 +166,21 @@ async function main() {
   const uri = process.env.MONGO_URI || process.env.MONGODB_URI;
   if (!uri) throw new Error("MONGO_URI is not set");
   const client = await new MongoClient(uri).connect();
+  const apply = process.argv.includes("--apply"), force = process.argv.includes("--force");
   try {
-    const summary = await refresh(client.db("manoVino").collection("products"),
-      { apply: process.argv.includes("--apply"), force: process.argv.includes("--force") });
+    const collection = client.db("manoVino").collection("products");
+    // New products first, so this run's stock refresh already covers them. A failure here never stops the refresh.
+    if (!process.argv.includes("--no-new")) {
+      try {
+        const added = await addNewProducts(collection, { apply, force: process.argv.includes("--force-new") });
+        console.log(`[NEW] ${JSON.stringify(added)}`);
+        if (added.aborted) process.exitCode = 1;
+      } catch (error) {
+        console.error(`[NEW] failed: ${error.message}`);
+        process.exitCode = 1;
+      }
+    }
+    const summary = await refresh(collection, { apply, force });
     console.log(`[STOCK] ${JSON.stringify(summary)}`);
     if (summary.aborted) process.exitCode = 1; // shows as a failed run
   } finally {
