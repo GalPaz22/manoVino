@@ -1,7 +1,13 @@
 // Mano Vino stock and price refresh: one pass, then exits (a Render cron job).
 //
-// The product page is the source: its schema.org JSON-LD says what the shopper sees ("SOLD OUT" = OutOfStock). The
-// item API's IsActive is not stock — it stays true for sold-out wines (224 of them on 26.11.2026) — so it is not used.
+// The store's own shop listing (/shop?pageNum=N, every product the store sells, about 30 pages) is the first source:
+// each card carries the id, the final price and an add-to-cart button only when it can be bought. A row that is not on
+// the listing is read from its product page, whose schema.org JSON-LD says what the shopper sees ("SOLD OUT" =
+// OutOfStock); when the listing was read in full and the page gives no answer either, the product is no longer sold.
+// The listing also covers what pages cannot: rows whose URL sits under /shop/inactive/ although the store still lists
+// them, and pages without JSON-LD (slug URLs, wine boxes). Before 12.12.2026 those were never refreshed, so a retired
+// "Carpineto Chianti Classico" stayed in stock at ₪78 beside the real one at ₪85.
+// The item API's IsActive is not stock — it stays true for sold-out wines (224 of them on 26.11.2026) — so it is not used.
 //
 //   node stock-refresh.mjs            dry run: reads the pages and prints what would change
 //   node stock-refresh.mjs --apply    writes it
@@ -11,7 +17,7 @@
 //
 // First adds the store's new products (new-products.mjs, from the item API). Then the refresh, which writes only price,
 // stockStatus/stock_status, lastSeenAt, updatedAt (on a change), and un-hides a product that was hidden as
-// 'removed-from-site' once its own page is back. Neither step deletes or hides products.
+// 'removed-from-site' or 'retired-not-on-site' once the store sells it again. Neither step deletes or hides products.
 import { MongoClient } from "mongodb";
 import { pathToFileURL } from "node:url";
 import { addNewProducts } from "./new-products.mjs";
@@ -24,7 +30,13 @@ export const RULES = {
   minRows: 100,        // fewer rows than this means the catalog read is wrong
   minReadable: 0.85,   // share of shown products whose page gave a clear answer
   maxFlips: 0.15,      // share of shown products allowed to change stock in one run
+  listingPages: 60,    // most listing pages read (the store had 29 on 12.12.2026)
 };
+
+const SHOP = "https://www.manovino.co.il/shop";
+// Hidden because the store stopped selling them, so they come back when it sells them again. Rows hidden for another
+// reason ("duplicate": an old copy of a product the store sells under a newer id) never return by themselves.
+const RETURNABLE = new Set(["removed-from-site", "retired-not-on-site"]);
 
 const INACTIVE = /\/shop\/inactive(\/|$|\?)/i;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -64,6 +76,50 @@ export async function readPage(url, { fetchImpl = fetch, rules = RULES, wait = s
       await wait(1500 * attempt ** 2); // also what a rate limit (429) needs
     }
   }
+}
+
+const unescape = (s) => s.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+
+/** The cards of one listing page: [{id, price, inStock, name}]. */
+export function parseListing(html) {
+  return String(html).split('class="catalogItemBox ').slice(1).map((card) => {
+    const id = card.match(/item-id="(\d+)"/)?.[1];
+    const price = Number(card.match(/class="finalPrice" data-price="([\d.]+)"/)?.[1]);
+    const max = card.match(/data-max="(-?\d*)"/)?.[1];
+    const inStock = /addToCart\(/.test(card) && max !== "0";
+    const name = unescape(card.match(/class="itemTitle">\s*([\s\S]*?)\s*<\/h3>/)?.[1] || "");
+    return id && price > 0 ? { id, price, inStock, name } : null;
+  }).filter(Boolean);
+}
+
+/** Map id -> {kind: 'product', ...} of every product the store lists, or null when the listing could not be read. */
+export async function readListing({ fetchImpl = fetch, rules = RULES, wait = sleep, base = SHOP } = {}) {
+  const found = new Map();
+  try {
+    for (let page = 1; page <= rules.listingPages; page++) {
+      let html;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const res = await fetchImpl(`${base}?pageNum=${page}`, { headers: { "User-Agent": "Mozilla/5.0 (compatible; stock-check)" },
+            redirect: "follow", signal: AbortSignal.timeout(rules.timeoutMs) });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          html = await res.text();
+          break;
+        } catch (error) {
+          if (attempt >= rules.attempts) throw error;
+          await wait(1500 * attempt ** 2);
+        }
+      }
+      const cards = parseListing(html);
+      const before = found.size;
+      for (const card of cards) found.set(card.id, { kind: "product", price: card.price, inStock: card.inStock, id: card.id });
+      if (!cards.length || found.size === before) return found.size >= rules.minRows ? found : null; // past the last page
+      await wait(rules.pauseMs);
+    }
+  } catch {
+    return null;
+  }
+  return null; // more pages than expected: not trusted
 }
 
 const stockOf = (row) => String(row.stockStatus || row.stock_status || "").toLowerCase().replace("_", "");
@@ -119,13 +175,28 @@ export async function refresh(collection, { apply = false, force = false, now = 
     { notInStore: { $ne: true }, url: { $type: "string" } },
     { projection: { id: 1, url: 1, price: 1, stockStatus: 1, stock_status: 1, hidden: 1, hiddenReason: 1 } },
   ).toArray();
-  const shown = all.filter((r) => r.hidden !== true && !INACTIVE.test(r.url));
+  const visible = all.filter((r) => r.hidden !== true).length;
+  if (visible < rules.minRows) return { aborted: `only ${visible} shown products in the catalog` };
+  const listing = await readListing({ fetchImpl, rules, wait });
+  // With the listing, shown rows under /shop/inactive/ are checked too: the store lists some of them, and the rest must
+  // not stay in stock. Without it they are left as they were (their pages always redirect to inactive).
+  const listed = (r) => listing?.has(String(r.id));
+  const shown = all.filter((r) => r.hidden !== true && (listing || !INACTIVE.test(r.url)));
   // Products hidden because their page was gone are checked too, so one that returns to the site returns to search.
-  const removed = all.filter((r) => r.hidden === true && r.hiddenReason === "removed-from-site" && !INACTIVE.test(r.url));
+  const removed = all.filter((r) => r.hidden === true && RETURNABLE.has(r.hiddenReason) && (listed(r) || !INACTIVE.test(r.url)));
   if (shown.length < rules.minRows) return { aborted: `only ${shown.length} shown products in the catalog` };
 
   const rows = [...shown, ...removed];
-  const readings = await readAll(rows, { rules, fetchImpl, wait, log });
+  const unlisted = rows.filter((r) => !listed(r));
+  const pageReadings = await readAll(unlisted, { rules, fetchImpl, wait, log });
+  const byRow = new Map(unlisted.map((r, i) => [r, pageReadings[i]]));
+  const readings = rows.map((r) => {
+    if (listed(r)) return listing.get(String(r.id));
+    const reading = byRow.get(r);
+    // The full listing does not have it and its page names no product of its own: the store no longer sells it.
+    if (listing && reading.kind !== "error" && !(reading.kind === "product" && reading.id === String(r.id))) return { kind: "inactive" };
+    return reading;
+  });
   const shownIds = new Set(shown.map((r) => String(r.id)));
   const plans = [];
   rows.forEach((row, i) => {
@@ -140,7 +211,7 @@ export async function refresh(collection, { apply = false, force = false, now = 
   const readable = ((shownKinds.product || 0) + (shownKinds.inactive || 0)) / shown.length;
   const flips = plans.filter((p) => p.plan.flip);
   const summary = {
-    apply, shown: shown.length, removed: removed.length, pages: shownKinds, removedPages: kinds(removed, shown.length),
+    apply, listing: listing ? listing.size : null, shown: shown.length, removed: removed.length, pages: shownKinds, removedPages: kinds(removed, shown.length),
     nowInStock: flips.filter((p) => p.plan.set.stockStatus === "instock").length,
     nowOutOfStock: flips.filter((p) => p.plan.set.stockStatus === "outofstock").length,
     priceChanges: plans.filter((p) => p.plan.price).length,
