@@ -547,12 +547,19 @@ async function processDescriptionsAndCategories() {
 
 // ========== 7) Express Routes ==========
 app.get('/fetch-mood-items', async (req, res) => {
+  // Starts a full fetch + paid GPT pass: only with FETCH_TOKEN (header or ?token=).
+  // The twice-daily cron below does not go through HTTP and is unaffected.
+  const expected = String(process.env.FETCH_TOKEN || '');
+  const given = String(req.get('x-fetch-token') || req.query.token || '');
+  const ok = expected.length > 0 && given.length === expected.length &&
+    require('crypto').timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+  if (!ok) return res.status(expected ? 401 : 503).json({ error: expected ? 'Invalid token' : 'FETCH_TOKEN is not configured' });
   try {
     await fetchAndStoreData();
     res.status(200).json({ message: 'Data fetched, upserted, GPT processed.' });
   } catch (error) {
     console.error('❌ Error during manual fetch:', error.message);
-    res.status(500).json({ error: 'Failed to fetch and store data', details: error.message });
+    res.status(500).json({ error: 'Failed to fetch and store data' });
   }
 });
 
